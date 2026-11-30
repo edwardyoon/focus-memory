@@ -219,8 +219,12 @@ function renderCompactSigma(sigma) {
  * entries. This is the block the engine prepends to the first surviving user
  * message after a stage-2 removal. Past tense, evidence-based, no directives.
  * @param {object} sigma - the session Σ
- * @param {{maxTokens?: number}} [opts] - render budget (default 1500; the
- *   C++ sends its sum_budget, clamped to 300..6000 by the route)
+ * @param {{maxTokens?: number, currentTask?: string}} [opts] - render budget
+ *   (default 1500; the C++ sends its sum_budget, clamped to 300..6000 by the
+ *   route) and, when set, the FRESH latest user instruction (extracted from the
+ *   live transcript by the route — NOT the σ snapshot, which often lacks
+ *   latest_request) rendered FIRST as the current-task anchor; it overrides the
+ *   old user requests in hist_requests and the old first surviving user message.
  * @returns {string} the block (never empty — the header is always emitted)
  */
 // JS has no tokenizer → conservative bytes/3 estimate (the C++-side
@@ -236,6 +240,23 @@ function renderStripSigma(sigma, opts = {}) {
   ].join('\n');
   const out = [header]; // header always included even over budget (engine rejects an empty block)
   let used = estTokens(header);
+
+  // Current-task anchor (2026-11-30): the verbatim latest user instruction,
+  // rendered FIRST (right after the header) so it OVERRIDES any older user
+  // message in the surviving context. After a strip the first SURVIVING user
+  // message can be 2-3 turns old and reads like a task; with no explicit
+  // current-task line the model re-latches onto it and re-does that old work
+  // (the reported "forgot what it was doing, redid 2-3 turns ago" symptom).
+  // This mirrors the post-compaction injection (sessionstart-inject-state
+  // appends the verbatim last user message) — the strip path previously had
+  // no such anchor. Always included (like the header): it is the most
+  // important line and short (caller caps it ~400 chars).
+  const currentTask = typeof opts.currentTask === 'string' ? opts.currentTask.trim() : '';
+  if (currentTask) {
+    const line = `current task (latest user instruction, verbatim — the work to continue; it OVERRIDES any older user message still in the surviving context):\n${currentTask}`;
+    out.push(line);
+    used += estTokens(line) + 1;
+  }
 
   // Priority order = output order. cap = max items per section.
   const plan = [

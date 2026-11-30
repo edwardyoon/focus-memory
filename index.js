@@ -2834,9 +2834,17 @@ httpApp.post("/sigma/refresh", async (c) => {
     // land via the other path — the remainder rides the next refresh).
     // P1-5: the server path uses a 500ms lock deadline (not the 2s hook default).
     absorbClaim = skillState.claimHistAbsorb(session, 500);
+    // Current-task anchor (2026-11-30): the FRESH latest user instruction,
+    // extracted from the live transcript (NOT the σ snapshot — the σ file
+    // often lacks latest_request). Rendered first in the strip block so it
+    // overrides the old user requests in hist_requests and the old first
+    // surviving user message, which otherwise re-latch the model onto the
+    // task from 2-3 turns ago (the reported "redid old work" symptom).
+    const tp = skillState.ensureTranscriptPath(session);
+    const currentTask = tp ? skillState.extractLastUserMessage(tp, 400) : '';
     if (!absorbClaim) {
       const current = skillState.loadSigma(session);
-      const block = skillState.renderStripSigma(current, { maxTokens });
+      const block = skillState.renderStripSigma(current, { maxTokens, currentTask });
       const hash = skillState.hashBlock(block);
       // P0-5: progress fields on every path — no mapping was attempted here
       // (the other process owns the absorption), so to_bytes=0/map=fail.
@@ -2851,7 +2859,6 @@ httpApp.post("/sigma/refresh", async (c) => {
     const BUDGET_MS = 300000;
     let partial = false;
 
-    const tp = skillState.ensureTranscriptPath(session);
     const cwd = skillState.cwdFromTranscriptPath(tp);
     const sigma0 = skillState.loadSigma(session);
     const fromBytes = Math.max(0, Number(sigma0.hist_last_bytes) || 0);
@@ -2929,7 +2936,7 @@ httpApp.post("/sigma/refresh", async (c) => {
     // call absorbed, otherwise the prior value) — the C++ drain's no-progress
     // detection keys off it across passes.
     const histLast = Math.max(0, Number(after.hist_last_bytes) || 0);
-    const block = skillState.renderStripSigma(after, { maxTokens });
+    const block = skillState.renderStripSigma(after, { maxTokens, currentTask });
     const hash = skillState.hashBlock(block);
     log(
       `[sigma-refresh] session=${session} cut=${cut} wait=${wait} llm=${llm || "main"} map=${mapKind} from=${fromBytes} to=${toBytes} hist_last=${histLast} ordDelta=${ordDelta ?? "-"} consumed=${consumed} partial=${partial} block_chars=${block.length} hash=${hash} ms=${Date.now() - startedAt}`
