@@ -16,9 +16,13 @@ Re-ground once per segment, then act. A second "let me re-ground" preamble is a 
 
 ## Search tools
 
-Optional helpers, not a gate. Route by intent: why was X done → `trace_decision_chain`; who calls X → `trace_references`; work on file Z → `get_context_bundle`; where is logic X → `search_code`; which files contain X → `search_file_structure`; docs/schema → `search_project_facts`.
+Two different obligations — do not confuse them.
 
-**At most 3 search calls per question, then act.**
+**Before starting implementation or any change (mandatory).** This workspace already contains procedure docs and past-session decisions; grepping and reading alone will miss them. Query first, in this order: ① `search_work_memory` — how was this topic handled before ② `trace_decision_chain` — how the decision evolved, current state ③ `search_code` / `query_graph` — where the logic lives, who calls it ④ `search_project_facts` — schema and infra topology. A procedure doc that turns up is the rule: follow it, do not route around it with an ad-hoc shortcut. Report a no-result too — "nothing found" is a finding, not a silence.
+
+**While investigating a question (optional helpers, not a gate).** Route by intent: why was X done → `trace_decision_chain`; who calls X → `trace_references`; work on file Z → `get_context_bundle`; where is logic X → `search_code`; which files contain X → `search_file_structure`; docs/schema → `search_project_facts`.
+
+**At most 3 search calls per question during investigation, then act.** The mandatory pre-implementation pass above does not count against this budget.
 
 ## Hooks
 
