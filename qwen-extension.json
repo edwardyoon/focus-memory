@@ -78,6 +78,20 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "description": "Repeat-call guard — records every tool call (tool_name + sha256(args)) in a per-session ring buffer (last 10); 3rd identical call within the window → warning via additionalContext, 4th+ → decision:deny with correction reason (max 3 denies per signature, then fail-open). Detects model retry loops on unchanged inputs. Fail-open on any internal error. Active by default; FOCUSMEMORY_REPEATGUARD=off disables",
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ${extensionPath}${/}hooks${/}posttool-repeat-guard.js",
+            "name": "posttool-repeat-guard",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "description": "Ghost file citation gate — block stop when the turn's final message cites a dated todos file (todos/YYYY-MM-DD.md, relative or absolute) that does not exist on disk (2026-09-26 confabulation class: a ghost file citation anchored a fabricated work narrative); re-injects a correction prompt forcing disk re-verification. Self-limits via Σ (max 3 blocks / 30 min window, identical-message loop skip). Gated by FOCUSMEMORY_SKILLSTATE=on (off/unset → immediate no-op, fail-open)",
