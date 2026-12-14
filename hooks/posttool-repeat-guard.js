@@ -27,7 +27,7 @@
 //
 // Behavior (spec 2026-12-13, minimal implementation):
 //   1. Record every successful tool call as (tool_name, sha256(tool_input))
-//      in a per-session ring buffer of the last RING_SIZE(10) calls.
+//      in a per-session ring buffer of the last RING_SIZE(15) calls.
 //   2. Same signature appearing THRESHOLD(3)+ times in the ring → detect.
 //   3. First detection of a signature → advisory additionalContext warning
 //      (once per episode).
@@ -58,7 +58,8 @@ const crypto = require('crypto');
 const { STATE_DIR, withLock, atomicWrite, appendTelemetry } = require('./lib/state.js');
 const { env } = require('./lib/config.js');
 
-const RING_SIZE = 10;      // spec: keep the last 10 calls
+const RING_SIZE = 15;      // spec: keep the last 15 calls (was 10; increased to
+                           // survive interleaved tool calls during multi-step work)
 const THRESHOLD = 3;       // spec: 3+ identical occurrences → detect
 const MAX_DENIES = 3;      // self-cap per signature per session (fail-open after)
 const MAX_SIG_STATE = 100; // bound the sigState map (evict oldest episodes)
@@ -92,11 +93,21 @@ function stableStringify(v) {
 
 /**
  * Short stable hash of a tool's arguments (loop-detection key component).
+ * For run_shell_command, only the `command` field is hashed — the `description`
+ * field varies per call even when the actual command is identical, which would
+ * otherwise defeat loop detection (same command retried with different
+ * descriptions = different signatures).
  * @param {*} input - event.tool_input (any shape, possibly undefined)
+ * @param {string} toolName - event.tool_name (used to select which fields to hash)
  * @returns {string} 12-hex-char sha256 prefix
  */
-function hashInput(input) {
-  return crypto.createHash('sha256').update(stableStringify(input)).digest('hex').slice(0, 12);
+function hashInput(input, toolName) {
+  let target = input;
+  if (toolName === 'run_shell_command' && input && typeof input === 'object' && !Array.isArray(input)) {
+    // command가 같으면 같은 호출 — description은 부수적 메타데이터
+    target = { command: input.command };
+  }
+  return crypto.createHash('sha256').update(stableStringify(target)).digest('hex').slice(0, 12);
 }
 
 /**
@@ -167,7 +178,7 @@ function main() {
   const toolName = event.tool_name;
   if (!sessionId || !toolName) return;
 
-  const h = hashInput(event.tool_input);
+  const h = hashInput(event.tool_input, toolName);
   const sig = `${toolName}:${h}`;
   const now = Date.now();
 
