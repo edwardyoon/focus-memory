@@ -188,6 +188,7 @@ module.exports = {
   SESSION_UUID_RE,
   CONFIG,
   env,
+  intEnv,
   skillStateEnabled,
   KEY_RULES,
   SECTION_CAPS,

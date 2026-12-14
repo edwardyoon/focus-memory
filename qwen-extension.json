@@ -41,6 +41,17 @@
             "timeout": 40000
           }
         ]
+      },
+      {
+        "description": "Repeat-guard turn boundary — resets the per-turn tool-call counter so the PostToolUse call-volume checkpoint measures one user turn, not the whole session. Silent by design (no stdout, no context injection). Gated by FOCUSMEMORY_CALLCHECK=off (default on)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ${extensionPath}${/}hooks${/}posttool-repeat-guard.js",
+            "name": "repeat-guard-turn-reset",
+            "timeout": 5000
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -80,7 +91,7 @@
     ],
     "PostToolUse": [
       {
-        "description": "Repeat-call guard — records every tool call (tool_name + sha256(args)) in a per-session ring buffer (last 10); 3rd identical call within the window → warning via additionalContext, 4th+ → decision:deny with correction reason (max 3 denies per signature, then fail-open). Detects model retry loops on unchanged inputs. Fail-open on any internal error. Active by default; FOCUSMEMORY_REPEATGUARD=off disables",
+        "description": "Repeat-call guard — records every tool call (tool_name + sha256(args)) in a per-session ring buffer (last 15); 3rd identical call within the window → warning via additionalContext, 4th+ → decision:deny with correction reason (max 3 denies per signature, then fail-open). Detects model retry loops on unchanged inputs. Also runs a per-turn call-volume checkpoint: past FOCUSMEMORY_CALLCHECK_AT (default 30) calls in one turn → one advisory additionalContext asking whether information gathering is complete (no deny; FOCUSMEMORY_CALLCHECK=off disables just that). Fail-open on any internal error. Active by default; FOCUSMEMORY_REPEATGUARD=off disables",
         "matcher": "*",
         "hooks": [
           {

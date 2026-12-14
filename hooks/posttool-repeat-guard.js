@@ -38,6 +38,23 @@
 //   that signature's warn/deny state, so a later fresh episode warns again
 //   instead of jumping straight to deny.
 //
+// Per-turn call-volume checkpoint (added 2026-12-14, same file, additive):
+//   The repeat detection above is blind to CHURN — 40 different greps in one
+//   turn never produce an identical signature, so nothing fires while the
+//   model wanders. This adds a second, volume-based check: count this turn's
+//   calls and, once past TURN_CALL_WARN, inject an additionalContext asking
+//   whether the information gathering is complete (proceed, or ask the user
+//   what is still missing). Warns ONCE per turn, advisory only — no deny, so
+//   a legitimately deep turn is never blocked.
+//
+//   Turn boundary: there is no usable turn counter in the runtime state.
+//   `turnEpoch` (lib/state.js) is bumped by reset-memory-flag.js, which is
+//   NOT registered in qwen-extension.json — verified 2026-12-14: live state
+//   files carry no `turnEpoch` and `memoryCalledEpoch: 0`. So this hook owns
+//   the boundary itself: it is also registered for UserPromptSubmit and
+//   resets `turn` there (hook_event_name dispatch), keeping the counter
+//   per-turn without touching any other hook or state file.
+//
 // State: <STATE_DIR>/<sid>.repeat.json — locked read-modify-write (withLock +
 // atomicWrite from lib/state.js), swept by cleanup-session.js (7-day stale).
 // Separate file from <sid>.json to avoid lock contention with the PreToolUse
@@ -56,12 +73,13 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { STATE_DIR, withLock, atomicWrite, appendTelemetry } = require('./lib/state.js');
-const { env } = require('./lib/config.js');
+const { env, intEnv } = require('./lib/config.js');
 
 const RING_SIZE = 15;      // spec: keep the last 15 calls (was 10; increased to
                            // survive interleaved tool calls during multi-step work)
 const THRESHOLD = 3;       // spec: 3+ identical occurrences → detect
 const MAX_DENIES = 3;      // self-cap per signature per session (fail-open after)
+const TURN_CALL_WARN = intEnv('FOCUSMEMORY_CALLCHECK_AT', 30); // per-turn call count that triggers the checkpoint
 const MAX_SIG_STATE = 100; // bound the sigState map (evict oldest episodes)
 const MAX_MSG_CHARS = 700; // message budget — the guard must not bloat context
 
@@ -74,6 +92,17 @@ const MAX_MSG_CHARS = 700; // message budget — the guard must not bloat contex
  */
 function repeatGuardEnabled() {
   return env('FOCUSMEMORY_REPEATGUARD', 'on') !== 'off';
+}
+
+/**
+ * Call-volume checkpoint gate — active unless FOCUSMEMORY_CALLCHECK is "off".
+ * Narrows the checkpoint only: FOCUSMEMORY_REPEATGUARD=off still disables the
+ * whole hook (checked first in main()), so this knob silences the checkpoint
+ * while leaving the repeat detection running.
+ * @returns {boolean}
+ */
+function callCheckEnabled() {
+  return env('FOCUSMEMORY_CALLCHECK', 'on') !== 'off';
 }
 
 /**
@@ -122,7 +151,7 @@ function repeatFile(sessionId) {
 /**
  * Read a session's repeat state; missing or corrupt file yields empty state.
  * @param {string} sessionId
- * @returns {{ring: Array, sigState: object}}
+ * @returns {{ring: Array, sigState: object, turn: {count: number, warned: boolean, ts: number}}}
  */
 function loadRepeat(sessionId) {
   try {
@@ -130,10 +159,30 @@ function loadRepeat(sessionId) {
     return {
       ring: Array.isArray(raw.ring) ? raw.ring : [],
       sigState: raw.sigState && typeof raw.sigState === 'object' ? raw.sigState : {},
+      turn: raw.turn && typeof raw.turn === 'object' ? raw.turn : { count: 0, warned: false, ts: 0 },
     };
   } catch {
-    return { ring: [], sigState: {} };
+    return { ring: [], sigState: {}, turn: { count: 0, warned: false, ts: 0 } };
   }
+}
+
+/**
+ * Reset the per-turn call counter — runs on UserPromptSubmit (a new turn
+ * starts). Skips the write when the counter is already clean, so a prompt
+ * that follows a quiet turn costs no I/O.
+ * @param {string} sessionId
+ * @returns {void}
+ */
+function resetTurnCounter(sessionId) {
+  try {
+    const file = repeatFile(sessionId);
+    withLock(file, () => {
+      const st = loadRepeat(sessionId);
+      if (st.turn && Number(st.turn.count) === 0 && !st.turn.warned) return;
+      st.turn = { count: 0, warned: false, ts: Date.now() };
+      atomicWrite(file, JSON.stringify(st));
+    });
+  } catch { /* fail-open */ }
 }
 
 /**
@@ -160,6 +209,18 @@ function buildDenyReason(toolName, count, denies) {
 }
 
 /**
+ * Build the per-turn volume checkpoint (advisory, once per turn).
+ * Asks the model to judge its own coverage instead of churning: enough →
+ * act, not enough → name the gap or ask the user.
+ * @param {number} count - tool calls used this turn (including this one)
+ * @returns {string}
+ */
+function buildVolumeWarning(count) {
+  const msg = `[FocusMemory call-volume checkpoint] This turn has used ${count} tool calls (checkpoint at ${TURN_CALL_WARN}). Before the next call, judge your information gathering: is it COMPLETE? If yes, stop exploring and act on what you have. If something is still missing, name that one gap and fetch it in a single targeted call — or ask the user what you still need, rather than probing further. Broad "just in case" exploration does not improve the answer and burns the turn.`;
+  return msg.length > MAX_MSG_CHARS ? `${msg.slice(0, MAX_MSG_CHARS)}…` : msg;
+}
+
+/**
  * PostToolUse entry — record the call, detect repetition, warn once, then
  * escalate to deny (self-capped). Silent (exit 0, no stdout) when nothing to
  * report or on any failure.
@@ -175,8 +236,17 @@ function main() {
     return;
   }
   const sessionId = event.session_id;
+  if (!sessionId) return;
+
+  // New turn → reset this turn's call counter, then stay silent. This is the
+  // hook's only UserPromptSubmit behavior (see the header note on turnEpoch).
+  if (event.hook_event_name === 'UserPromptSubmit') {
+    if (callCheckEnabled()) resetTurnCounter(sessionId);
+    return;
+  }
+
   const toolName = event.tool_name;
-  if (!sessionId || !toolName) return;
+  if (!toolName) return;
 
   const h = hashInput(event.tool_input, toolName);
   const sig = `${toolName}:${h}`;
@@ -191,6 +261,22 @@ function main() {
       ring.push({ t: toolName, h, ts: now });
       const count = ring.filter((e) => e && e.t === toolName && e.h === h).length;
       const sigState = st.sigState;
+
+      // Per-turn volume checkpoint — counted independently of the ring (the
+      // ring is capped at RING_SIZE and keyed per signature, so it cannot
+      // answer "how many calls has this turn used?").
+      let volumeAction = 'silent';
+      let turnCount = 0;
+      if (callCheckEnabled()) {
+        const turn = st.turn && typeof st.turn === 'object' ? st.turn : { count: 0, warned: false };
+        turnCount = (Number.isFinite(Number(turn.count)) ? Number(turn.count) : 0) + 1;
+        if (turnCount >= TURN_CALL_WARN && !turn.warned) {
+          turn.warned = true;
+          volumeAction = 'checkpoint';
+        }
+        st.turn = { count: turnCount, warned: turn.warned === true, ts: now };
+      }
+
       let action = 'silent';
       let denies = 0;
       if (count < THRESHOLD) {
@@ -216,22 +302,35 @@ function main() {
         keys.sort((a, b) => (sigState[a].firstTs || 0) - (sigState[b].firstTs || 0));
         for (const k of keys.slice(0, keys.length - MAX_SIG_STATE)) delete sigState[k];
       }
-      atomicWrite(file, JSON.stringify({ ring, sigState }));
-      outcome = { action, count, denies };
+      atomicWrite(file, JSON.stringify({ ring, sigState, turn: st.turn }));
+      outcome = { action, count, denies, volumeAction, turnCount };
     });
   } catch {
     return; // fail-open
   }
 
   if (!outcome) return;
-  if (outcome.action === 'silent') return;
+
+  // The checkpoint fires only when the repeat detection stayed quiet this
+  // call — a repeat warn/deny is the stronger signal and already speaks.
+  const checkpoint = outcome.action === 'silent' && outcome.volumeAction === 'checkpoint';
+  if (outcome.action === 'silent' && !checkpoint) return;
 
   appendTelemetry({
     ts: now, session_id: sessionId, hook: 'posttool-repeat-guard',
-    event: outcome.action, tool: toolName, sig, count: outcome.count,
+    event: checkpoint ? 'turn_call_checkpoint' : outcome.action,
+    tool: toolName, sig, count: outcome.count,
+    ...(checkpoint ? { turn_calls: outcome.turnCount, at: TURN_CALL_WARN } : {}),
   });
 
-  if (outcome.action === 'warn') {
+  if (checkpoint) {
+    process.stdout.write(JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'PostToolUse',
+        additionalContext: buildVolumeWarning(outcome.turnCount),
+      },
+    }));
+  } else if (outcome.action === 'warn') {
     process.stdout.write(JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
